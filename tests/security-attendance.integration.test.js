@@ -22,6 +22,9 @@ const Admin = require("../models/Admin");
 const Parent = require("../models/Parent");
 const User = require("../models/User");
 const Class = require("../models/Class");
+const Event = require("../models/Event");
+const CampSession = require("../models/CampSession");
+const EventRegistration = require("../models/EventRegistration");
 const Term = require("../models/Term");
 const Program = require("../models/Program");
 const Category = require("../models/Category");
@@ -74,6 +77,47 @@ async function fixture() {
 }
 const auth = (person) => ({ Authorization: `Bearer ${person.token}` });
 const patch = (f, extra = {}) => ({ sessionDate: "26/10/2026", playerId: String(f.players[0]._id), status: "PRESENT", ...extra });
+
+test("event attendance is limited to the selected child and calendar month", async () => {
+  const f = await fixture();
+  const [player, sibling] = f.players;
+  const otherParent = await identity(Parent);
+  const camp = await Event.create({ title: "Holiday Camp", eventType: "HOLIDAY CAMP" });
+  const sessionDate = new Date("2026-12-10T00:00:00Z");
+  const session = await CampSession.create({ event: camp._id, sessionDate, sessionLabel: "Full day" });
+  await EventRegistration.create({ user: player._id, event: camp._id });
+  await Attendance.create([
+    {
+      event: camp._id, campSession: session._id, sessionDate,
+      records: [
+        { player: sibling._id, status: "ABSENT" },
+        { player: player._id, status: "PRESENT", note: "Staff note" },
+      ],
+    },
+    {
+      event: camp._id, sessionDate: new Date("2026-11-29T00:00:00Z"),
+      records: [{ player: player._id, status: "ABSENT" }],
+    },
+    {
+      class: f.cls._id, sessionDate,
+      records: [{ player: player._id, status: "LATE" }],
+    },
+  ]);
+
+  const url = `/api/user/events/attendance/${player._id}`;
+  await request(app).get(url).query({ month: "2026-12" }).set(auth(otherParent)).expect(403);
+  await request(app).get(url).query({ month: "2026-13" }).set(auth(f.parent)).expect(400);
+  const december = await request(app).get(url).query({ month: "2026-12" }).set(auth(f.parent)).expect(200);
+  assert.deepEqual(december.body.data, [{
+    date: "2026-12-10", title: "Holiday Camp", eventType: "HOLIDAY CAMP", status: "PRESENT",
+    sessionLabel: "Full day", startTime: "08:00 AM", endTime: "04:00 PM",
+  }]);
+  const november = await request(app).get(url).query({ month: "2026-11" }).set(auth(f.parent)).expect(200);
+  assert.equal(november.body.data[0].status, "ABSENT");
+  const siblingResult = await request(app).get(`/api/user/events/attendance/${sibling._id}`)
+    .query({ month: "2026-12" }).set(auth(f.parent)).expect(200);
+  assert.deepEqual(siblingResult.body.data, []);
+});
 
 test("parent cannot mutate admin attendance, fixtures, or read staff rosters", async () => {
   const f = await fixture();

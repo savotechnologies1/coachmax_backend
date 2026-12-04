@@ -979,6 +979,75 @@ exports.getMyEvents = async (req, res) => {
   }
 };
 
+exports.getMyEventAttendance = async (req, res) => {
+  const parentId = req.parent?._id;
+  if (!parentId) {
+    return res.status(403).json({ success: false, message: "A parent account is required" });
+  }
+
+  const { playerId } = req.params;
+  const { month } = req.query;
+  if (!mongoose.isObjectIdOrHexString(playerId) ||
+      typeof month !== "string" || !/^\d{4}-\d{2}$/.test(month) ||
+      !isDateOnly(month + "-01")) {
+    return res.status(400).json({ success: false, message: "Provide a valid player ID and month (YYYY-MM)" });
+  }
+
+  try {
+    const player = await User.findOne({ _id: playerId, parentId }).select("_id").lean();
+    if (!player) {
+      return res.status(403).json({ success: false, message: "Unauthorized child profile" });
+    }
+
+    const eventIds = await EventRegistration.distinct("event", { user: player._id });
+    if (!eventIds.length) return res.json({ success: true, data: [] });
+
+    const firstDay = dateOnlyStartUtc(month + "-01");
+    const nextMonth = new Date(firstDay);
+    nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+    // Include adjacent UTC dates for older records stored as local timestamps.
+    const previousDay = new Date(firstDay);
+    previousDay.setUTCDate(previousDay.getUTCDate() - 1);
+    const afterNextMonth = new Date(nextMonth);
+    afterNextMonth.setUTCDate(afterNextMonth.getUTCDate() + 1);
+    const entries = await Attendance.find({
+      event: { $in: eventIds },
+      sessionDate: { $gte: previousDay, $lt: afterNextMonth },
+      "records.player": player._id,
+    })
+      .select({
+        event: 1,
+        campSession: 1,
+        sessionDate: 1,
+        records: { $elemMatch: { player: player._id } },
+      })
+      .populate("event", "title eventType")
+      .populate("campSession", "sessionLabel startTime endTime")
+      .sort({ sessionDate: 1, _id: 1 })
+      .lean();
+
+    const data = entries.flatMap((entry) => {
+      const record = entry.records?.[0];
+      if (!entry.event || !record) return [];
+      const date = dateOnly(entry.sessionDate, "attendance.sessionDate");
+      if (!date?.startsWith(month + "-")) return [];
+      return [{
+        date,
+        title: entry.event.title,
+        eventType: entry.event.eventType,
+        status: record.status,
+        sessionLabel: entry.campSession?.sessionLabel,
+        startTime: entry.campSession?.startTime,
+        endTime: entry.campSession?.endTime,
+      }];
+    });
+    return res.json({ success: true, data });
+  } catch (error) {
+    console.error("getMyEventAttendance error:", error);
+    return res.status(500).json({ success: false, message: "Could not load event attendance" });
+  }
+};
+
 exports.getEventDetails = async (req, res) => {
   try {
     const { eventId } = req.params;
