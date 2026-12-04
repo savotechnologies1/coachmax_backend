@@ -101,6 +101,7 @@ const {
   getMyEvents,
   getMyEventAttendance,
   getMyEventAttendanceDetails,
+  reportParentEventAbsence,
   getEventDetails,
   getEventRegistrationDetails,
 } = require("../controllers/eventController");
@@ -165,6 +166,7 @@ router.get("/getMyEvents", auth, getMyEvents);
 router.get("/getEventDetails/:eventId", auth, getEventDetails);
 router.get("/events/attendance/:playerId", auth, getMyEventAttendance);
 router.get("/events/attendance/:playerId/:eventId", auth, getMyEventAttendanceDetails);
+router.post("/events/attendance/:playerId/:eventId/mark-absent", auth, reportParentEventAbsence);
 router.get("/events/registrations/:registrationId", auth, getEventRegistrationDetails);
 
 // League Statistics
