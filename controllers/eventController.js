@@ -999,8 +999,12 @@ exports.getMyEventAttendance = async (req, res) => {
       return res.status(403).json({ success: false, message: "Unauthorized child profile" });
     }
 
-    const eventIds = await EventRegistration.distinct("event", { user: player._id });
-    if (!eventIds.length) return res.json({ success: true, data: [] });
+    const registrations = await EventRegistration.find({ user: player._id })
+      .select("event status selectedSessions.sessionDate")
+      .populate("event", "title eventType startDate endDate")
+      .lean();
+    const eventIds = registrations.flatMap(({ event }) => event ? [event._id] : []);
+    if (!eventIds.length) return res.json({ success: true, data: [], events: [] });
 
     const firstDay = dateOnlyStartUtc(month + "-01");
     const nextMonth = new Date(firstDay);
@@ -1021,27 +1025,55 @@ exports.getMyEventAttendance = async (req, res) => {
         sessionDate: 1,
         records: { $elemMatch: { player: player._id } },
       })
-      .populate("event", "title eventType")
       .populate("campSession", "sessionLabel startTime endTime")
       .sort({ sessionDate: 1, _id: 1 })
       .lean();
 
+    const byEvent = new Map(registrations.flatMap((registration) =>
+      registration.event ? [[String(registration.event._id), registration]] : []
+    ));
+    const markedDates = new Map();
     const data = entries.flatMap((entry) => {
       const record = entry.records?.[0];
-      if (!entry.event || !record) return [];
+      const eventId = String(entry.event);
+      const event = byEvent.get(eventId)?.event;
+      if (!event || !record) return [];
       const date = dateOnly(entry.sessionDate, "attendance.sessionDate");
       if (!date?.startsWith(month + "-")) return [];
+      if (!markedDates.has(eventId)) markedDates.set(eventId, []);
+      markedDates.get(eventId).push(date);
       return [{
         date,
-        title: entry.event.title,
-        eventType: entry.event.eventType,
+        title: event.title,
+        eventType: event.eventType,
         status: record.status,
         sessionLabel: entry.campSession?.sessionLabel,
         startTime: entry.campSession?.startTime,
         endTime: entry.campSession?.endTime,
       }];
     });
-    return res.json({ success: true, data });
+    const thisMonth = month + "-01";
+    const nextMonthKey = dateOnly(nextMonth);
+    const events = [...byEvent].flatMap(([id, registration]) => {
+      const { event, status, selectedSessions } = registration;
+      const dates = markedDates.get(id) ?? [];
+      if (status === "REGISTERED") {
+        if (selectedSessions?.length) {
+          for (const session of selectedSessions) {
+            const date = dateOnly(session.sessionDate, "registration.sessionDate");
+            if (date?.startsWith(month + "-")) dates.push(date);
+          }
+        } else {
+          const start = dateOnly(event.startDate, "event.startDate");
+          const end = dateOnly(event.endDate, "event.endDate") ?? start;
+          if (start && start < nextMonthKey && end >= thisMonth) dates.push(start, end);
+        }
+      }
+      if (!dates.length) return [];
+      dates.sort();
+      return [{ id, title: event.title, eventType: event.eventType, firstDate: dates[0], lastDate: dates.at(-1) }];
+    }).sort((a, b) => a.firstDate.localeCompare(b.firstDate) || a.title.localeCompare(b.title));
+    return res.json({ success: true, data, events });
   } catch (error) {
     console.error("getMyEventAttendance error:", error);
     return res.status(500).json({ success: false, message: "Could not load event attendance" });

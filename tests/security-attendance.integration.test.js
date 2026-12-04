@@ -83,9 +83,19 @@ test("event attendance is limited to the selected child and calendar month", asy
   const [player, sibling] = f.players;
   const otherParent = await identity(Parent);
   const camp = await Event.create({ title: "Holiday Camp", eventType: "HOLIDAY CAMP" });
+  const clinic = await Event.create({ title: "Goalkeeping Workshop", startDate: new Date("2026-12-13T00:00:00Z") });
+  const nextCamp = await Event.create({
+    title: "Summer Camp", eventType: "HOLIDAY CAMP",
+    startDate: new Date("2026-12-28T00:00:00Z"), endDate: new Date("2027-01-06T00:00:00Z"),
+  });
   const sessionDate = new Date("2026-12-10T00:00:00Z");
   const session = await CampSession.create({ event: camp._id, sessionDate, sessionLabel: "Full day" });
   await EventRegistration.create({ user: player._id, event: camp._id });
+  await EventRegistration.create({ user: player._id, event: clinic._id });
+  await EventRegistration.create({
+    user: player._id, event: nextCamp._id,
+    selectedSessions: [{ sessionDate: new Date("2027-01-05T00:00:00Z") }],
+  });
   await Attendance.create([
     {
       event: camp._id, campSession: session._id, sessionDate,
@@ -112,11 +122,21 @@ test("event attendance is limited to the selected child and calendar month", asy
     date: "2026-12-10", title: "Holiday Camp", eventType: "HOLIDAY CAMP", status: "PRESENT",
     sessionLabel: "Full day", startTime: "08:00 AM", endTime: "04:00 PM",
   }]);
+  assert.deepEqual(december.body.events.map(({ title, firstDate }) => [title, firstDate]), [
+    ["Holiday Camp", "2026-12-10"],
+    ["Goalkeeping Workshop", "2026-12-13"],
+  ]);
+  const january = await request(app).get(url).query({ month: "2027-01" }).set(auth(f.parent)).expect(200);
+  assert.deepEqual(january.body.data, []);
+  assert.deepEqual(january.body.events.map(({ title, firstDate }) => [title, firstDate]), [
+    ["Summer Camp", "2027-01-05"],
+  ]);
   const november = await request(app).get(url).query({ month: "2026-11" }).set(auth(f.parent)).expect(200);
   assert.equal(november.body.data[0].status, "ABSENT");
   const siblingResult = await request(app).get(`/api/user/events/attendance/${sibling._id}`)
     .query({ month: "2026-12" }).set(auth(f.parent)).expect(200);
   assert.deepEqual(siblingResult.body.data, []);
+  assert.deepEqual(siblingResult.body.events, []);
 });
 
 test("parent cannot mutate admin attendance, fixtures, or read staff rosters", async () => {
