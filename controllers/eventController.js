@@ -1049,7 +1049,7 @@ exports.getMyEventAttendance = async (req, res) => {
         sessionDate: 1,
         records: { $elemMatch: { player: player._id } },
       })
-      .populate("campSession", "sessionLabel startTime endTime")
+      .populate("campSession", "sessionLabel sessionType startTime endTime")
       .sort({ sessionDate: 1, _id: 1 })
       .lean();
 
@@ -1067,11 +1067,13 @@ exports.getMyEventAttendance = async (req, res) => {
       if (!markedDates.has(eventId)) markedDates.set(eventId, []);
       markedDates.get(eventId).push(date);
       return [{
+        eventId,
         date,
         title: event.title,
         eventType: event.eventType,
         status: record.status,
         sessionLabel: entry.campSession?.sessionLabel,
+        sessionType: entry.campSession?.sessionType,
         startTime: entry.campSession?.startTime,
         endTime: entry.campSession?.endTime,
       }];
@@ -1101,6 +1103,101 @@ exports.getMyEventAttendance = async (req, res) => {
   } catch (error) {
     console.error("getMyEventAttendance error:", error);
     return res.status(500).json({ success: false, message: "Could not load event attendance" });
+  }
+};
+
+exports.getMyEventAttendanceDetails = async (req, res) => {
+  const parentId = req.parent?._id;
+  if (!parentId) {
+    return res.status(403).json({ success: false, message: "A parent account is required" });
+  }
+  const { playerId, eventId } = req.params;
+  if (!mongoose.isObjectIdOrHexString(playerId) || !mongoose.isObjectIdOrHexString(eventId)) {
+    return res.status(400).json({ success: false, message: "Provide valid player and event IDs" });
+  }
+
+  try {
+    const player = await User.findOne({ _id: playerId, parentId }).select("_id").lean();
+    if (!player) return res.status(403).json({ success: false, message: "Unauthorized child profile" });
+
+    const registration = await EventRegistration.findOne({ user: player._id, event: eventId })
+      .select("event status selectedSessions")
+      .populate("event", "title eventType description venueName venue address startDate endDate")
+      .lean();
+    if (!registration?.event) {
+      return res.status(404).json({ success: false, message: "Event registration not found" });
+    }
+
+    const [campSessions, entries] = await Promise.all([
+      CampSession.find({ event: eventId }).select("sessionDate sessionType sessionLabel startTime endTime isCancelled").lean(),
+      Attendance.find({ event: eventId, "records.player": player._id })
+        .select({ sessionDate: 1, campSession: 1, records: { $elemMatch: { player: player._id } } })
+        .sort({ updatedAt: 1, _id: 1 }).lean(),
+    ]);
+    const campsById = new Map(campSessions.map((session) => [String(session._id), session]));
+    const marks = new Map();
+    for (const entry of entries) {
+      const date = dateOnly(entry.sessionDate, "attendance.sessionDate");
+      if (!date || !entry.records?.length) continue;
+      const camp = campsById.get(String(entry.campSession));
+      marks.set(`${date}/${entry.campSession ?? ""}`, {
+        date,
+        status: entry.records[0].status,
+        sessionLabel: camp?.sessionLabel,
+        sessionType: camp?.sessionType,
+        startTime: camp?.startTime,
+        endTime: camp?.endTime,
+      });
+    }
+
+    const bookings = (registration.selectedSessions ?? []).flatMap((booking) => {
+      const date = dateOnly(booking.sessionDate, "registration.sessionDate");
+      const camp = booking.session
+        ? campsById.get(String(booking.session))
+        : campSessions.find((session) =>
+          session.sessionType === booking.sessionType && dateOnly(session.sessionDate) === date);
+      const bookedDate = date ?? dateOnly(camp?.sessionDate);
+      if (!bookedDate) return [];
+      return [{ booking, camp, date: bookedDate, sessionId: booking.session ?? camp?._id }];
+    });
+    const bookingsPerDate = new Map();
+    for (const { date } of bookings) bookingsPerDate.set(date, (bookingsPerDate.get(date) ?? 0) + 1);
+
+    const sessions = bookings.map(({ booking, camp, date, sessionId }) => {
+      const exact = `${date}/${sessionId ?? ""}`;
+      const day = `${date}/`;
+      const markKey = sessionId && marks.has(exact)
+        ? exact
+        : bookingsPerDate.get(date) === 1 ? day : null;
+      const mark = marks.get(markKey);
+      if (mark) marks.delete(markKey);
+      if (markKey === exact && bookingsPerDate.get(date) === 1) marks.delete(day);
+      return {
+        date,
+        sessionType: booking.sessionType ?? camp?.sessionType,
+        sessionLabel: camp?.sessionLabel,
+        startTime: booking.startTime ?? camp?.startTime,
+        endTime: booking.endTime ?? camp?.endTime,
+        status: mark?.status ?? (camp?.isCancelled || registration.status === "CANCELLED" ? "CANCELLED" : "NOT_MARKED"),
+      };
+    });
+    sessions.push(...marks.values());
+    sessions.sort((a, b) => a.date.localeCompare(b.date) || (a.startTime ?? "").localeCompare(b.startTime ?? ""));
+
+    const { event } = registration;
+    return res.json({ success: true, data: {
+      title: event.title,
+      eventType: event.eventType,
+      description: event.description,
+      venue: event.venueName || event.venue,
+      address: event.address,
+      startDate: dateOnly(event.startDate),
+      endDate: dateOnly(event.endDate),
+      sessions,
+    } });
+  } catch (error) {
+    console.error("getMyEventAttendanceDetails error:", error);
+    return res.status(500).json({ success: false, message: "Could not load event attendance details" });
   }
 };
 

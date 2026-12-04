@@ -119,8 +119,9 @@ test("event attendance is limited to the selected child and calendar month", asy
   await request(app).get(url).query({ month: "2026-13" }).set(auth(f.parent)).expect(400);
   const december = await request(app).get(url).query({ month: "2026-12" }).set(auth(f.parent)).expect(200);
   assert.deepEqual(december.body.data, [{
+    eventId: String(camp._id),
     date: "2026-12-10", title: "Holiday Camp", eventType: "HOLIDAY CAMP", status: "PRESENT",
-    sessionLabel: "Full day", startTime: "08:00 AM", endTime: "04:00 PM",
+    sessionLabel: "Full day", sessionType: "FULL_DAY", startTime: "08:00 AM", endTime: "04:00 PM",
   }]);
   assert.deepEqual(december.body.events.map(({ title, firstDate }) => [title, firstDate]), [
     ["Holiday Camp", "2026-12-10"],
@@ -137,6 +138,50 @@ test("event attendance is limited to the selected child and calendar month", asy
     .query({ month: "2026-12" }).set(auth(f.parent)).expect(200);
   assert.deepEqual(siblingResult.body.data, []);
   assert.deepEqual(siblingResult.body.events, []);
+});
+
+test("event attendance details distinguish booked half and full days for one child", async () => {
+  const f = await fixture();
+  const [player, sibling] = f.players;
+  const outsideParent = await identity(Parent);
+  const event = await Event.create({
+    title: "Holiday Camp Details", eventType: "HOLIDAY CAMP", venueName: "Academy",
+  });
+  const date = new Date("2026-12-14T00:00:00Z");
+  const nextDay = new Date("2026-12-15T00:00:00Z");
+  const [full, half, nextHalf] = await CampSession.create([
+    { event: event._id, sessionDate: date, sessionType: "FULL_DAY" },
+    { event: event._id, sessionDate: date, sessionType: "HALF_DAY" },
+    { event: event._id, sessionDate: nextDay, sessionType: "HALF_DAY" },
+  ]);
+  await EventRegistration.create({
+    user: player._id, event: event._id,
+    selectedSessions: [full, half, nextHalf].map((session) => ({
+      session: session._id, sessionDate: session.sessionDate, sessionType: session.sessionType,
+      endTime: session.sessionType === "HALF_DAY" ? "02:00 PM" : "04:00 PM",
+    })),
+  });
+  await Attendance.create([
+    {
+      event: event._id, campSession: full._id, sessionDate: date,
+      records: [{ player: sibling._id, status: "ABSENT" }, { player: player._id, status: "PRESENT" }],
+    },
+    {
+      event: event._id, sessionDate: nextDay,
+      records: [{ player: player._id, status: "LATE" }],
+    },
+  ]);
+  const endpoint = (child) => `/api/user/events/attendance/${child._id}/${event._id}`;
+  await request(app).get(endpoint(player)).set(auth(outsideParent)).expect(403);
+  await request(app).get(endpoint(sibling)).set(auth(f.parent)).expect(404);
+  const result = await request(app).get(endpoint(player)).set(auth(f.parent)).expect(200);
+  assert.equal(result.body.data.venue, "Academy");
+  assert.deepEqual(result.body.data.sessions.map(({ date, sessionType, endTime, status }) =>
+    [date, sessionType, endTime, status]), [
+    ["2026-12-14", "FULL_DAY", "04:00 PM", "PRESENT"],
+    ["2026-12-14", "HALF_DAY", "02:00 PM", "NOT_MARKED"],
+    ["2026-12-15", "HALF_DAY", "02:00 PM", "LATE"],
+  ]);
 });
 
 test("parent cannot mutate admin attendance, fixtures, or read staff rosters", async () => {

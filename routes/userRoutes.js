@@ -100,6 +100,7 @@ const {
   cancelRegistration,
   getMyEvents,
   getMyEventAttendance,
+  getMyEventAttendanceDetails,
   getEventDetails,
   getEventRegistrationDetails,
 } = require("../controllers/eventController");
@@ -163,6 +164,7 @@ router.post("/cancelRegistration", auth, cancelRegistration);
 router.get("/getMyEvents", auth, getMyEvents);
 router.get("/getEventDetails/:eventId", auth, getEventDetails);
 router.get("/events/attendance/:playerId", auth, getMyEventAttendance);
+router.get("/events/attendance/:playerId/:eventId", auth, getMyEventAttendanceDetails);
 router.get("/events/registrations/:registrationId", auth, getEventRegistrationDetails);
 
 // League Statistics
