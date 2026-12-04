@@ -597,6 +597,24 @@ exports.updateEvent = async (req, res) => {
 };
 
 
+async function getRegisteredChildren(parentId, eventIds) {
+  const byEvent = new Map();
+  if (!parentId || !eventIds.length) return byEvent;
+  const childIds = await User.distinct("_id", { parentId });
+  if (!childIds.length) return byEvent;
+  const registrations = await EventRegistration.find({
+    user: { $in: childIds },
+    event: { $in: eventIds },
+    status: "REGISTERED",
+  }).select("event user").lean();
+  for (const registration of registrations) {
+    const id = String(registration.event);
+    if (!byEvent.has(id)) byEvent.set(id, []);
+    byEvent.get(id).push(String(registration.user));
+  }
+  return byEvent;
+}
+
 exports.getAllEventsForUser = async (req, res) => {
   try {
     const userId = req.user._id;
@@ -607,10 +625,15 @@ exports.getAllEventsForUser = async (req, res) => {
       isArchived: { $ne: true },
     }).sort({ startDate: 1 });
 
-    const registrations = await EventRegistration.find({
-      user: userId,
-      status: "REGISTERED",
-    }).select("event");
+    const eventIds = events.map((event) => event._id);
+    const [registrations, registeredChildren] = await Promise.all([
+      EventRegistration.find({
+        user: userId,
+        event: { $in: eventIds },
+        status: "REGISTERED",
+      }).select("event"),
+      getRegisteredChildren(req.parent?._id, eventIds),
+    ]);
 
     const registeredEventIds = new Set(
       registrations.map((r) => r.event.toString())
@@ -619,6 +642,7 @@ exports.getAllEventsForUser = async (req, res) => {
     const updatedEvents = events.map((event) => ({
       ...serializeEvent(event),
       isRegistered: registeredEventIds.has(event._id.toString()),
+      registeredPlayerIds: registeredChildren.get(String(event._id)) ?? [],
     }));
 
     res.json({
@@ -1114,7 +1138,10 @@ exports.getEventDetails = async (req, res) => {
     }
 
     // Fetch camp sessions if Holiday Camp
-    const campSessions = await CampSession.find({ event: eventId }).sort({ sessionDate: 1, sessionType: 1 });
+    const [campSessions, registeredChildren] = await Promise.all([
+      CampSession.find({ event: eventId }).sort({ sessionDate: 1, sessionType: 1 }),
+      getRegisteredChildren(req.parent?._id, [event._id]),
+    ]);
 
     res.json({
       success: true,
@@ -1129,6 +1156,7 @@ exports.getEventDetails = async (req, res) => {
 
         userRegistrationStatus,
         userRegistration,
+        registeredPlayerIds: registeredChildren.get(String(event._id)) ?? [],
         campSessions: campSessions.map(serializeCampSession),
       },
     });

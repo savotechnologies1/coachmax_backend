@@ -146,6 +146,28 @@ test("parent cannot mutate admin attendance, fixtures, or read staff rosters", a
   await request(app).get("/api/admin/getAllClassesForAssign").set(auth(f.parent)).expect(403);
   assert.equal(await Attendance.countDocuments(), 0);
 });
+
+test("event cards and details return registration only for children of the signed-in parent", async () => {
+  const f = await fixture();
+  const otherParent = await identity(Parent);
+  const otherPlayer = await User.create({
+    firstName: "Other", lastName: "Player", fullName: "Other Player",
+    dob: new Date("2015-10-30T00:00:00Z"), parentId: otherParent.doc._id,
+  });
+  const event = await Event.create({ title: "Registered Camp", eventType: "HOLIDAY CAMP" });
+  const [registered, cancelled] = f.players;
+  await EventRegistration.create([
+    { user: registered._id, event: event._id },
+    { user: cancelled._id, event: event._id, status: "CANCELLED" },
+    { user: otherPlayer._id, event: event._id },
+  ]);
+  const list = await request(app).get("/api/user/getAllEvents").set(auth(f.parent)).expect(200);
+  assert.deepEqual(list.body.data[0].registeredPlayerIds, [String(registered._id)]);
+  const details = await request(app).get(`/api/user/getEventDetails/${event._id}`).set(auth(f.parent)).expect(200);
+  assert.deepEqual(details.body.data.registeredPlayerIds, [String(registered._id)]);
+  const otherList = await request(app).get("/api/user/getAllEvents").set(auth(otherParent)).expect(200);
+  assert.deepEqual(otherList.body.data[0].registeredPlayerIds, [String(otherPlayer._id)]);
+});
 test("assigned coach can update, unrelated coach and nonmember player cannot", async () => {
   const f = await fixture();
   await request(app).post(`/api/coach/attendance/${f.cls._id}/single`).set(auth(f.otherCoach)).send(patch(f)).expect(403);
