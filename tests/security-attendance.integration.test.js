@@ -214,6 +214,55 @@ test("event attendance details distinguish booked half and full days for one chi
   ]);
 });
 
+test("a parent reports absence only for the booked event session that remains unmarked", async () => {
+  const f = await fixture();
+  const [player, sibling] = f.players;
+  const outsideParent = await identity(Parent);
+  const event = await Event.create({ title: "Half and Full Camp", eventType: "HOLIDAY CAMP" });
+  const today = todayDateOnly();
+  const tomorrow = addDateOnlyDays(today, 1);
+  const [half, full, unbooked, cancelled] = await CampSession.create([
+    { event: event._id, sessionDate: dateOnlyToUtc(today), sessionType: "HALF_DAY" },
+    { event: event._id, sessionDate: dateOnlyToUtc(today), sessionType: "FULL_DAY" },
+    { event: event._id, sessionDate: dateOnlyToUtc(tomorrow), sessionType: "HALF_DAY" },
+    { event: event._id, sessionDate: dateOnlyToUtc(tomorrow), sessionType: "FULL_DAY", isCancelled: true },
+  ]);
+  await EventRegistration.create({
+    user: player._id, event: event._id,
+    selectedSessions: [half, full, cancelled].map(({ _id, sessionDate, sessionType }) => ({
+      session: _id, sessionDate, sessionType,
+    })),
+  });
+  await Attendance.create([
+    { event: event._id, campSession: full._id, sessionDate: dateOnlyToUtc(today),
+      records: [{ player: player._id, status: "PRESENT" }] },
+    { event: event._id, campSession: half._id, sessionDate: dateOnlyToUtc(today),
+      records: [{ player: sibling._id, status: "PRESENT" }] },
+  ]);
+  const endpoint = `/api/user/events/attendance/${player._id}/${event._id}`;
+  const submit = (slot, date, parent = f.parent) =>
+    request(app).post(endpoint + "/mark-absent").set(auth(parent))
+      .send({ campSessionId: slot.id, sessionDate: date, reason: "Family commitment" });
+
+  await submit(half, today, outsideParent).expect(403);
+  await submit(half, addDateOnlyDays(today, -1)).expect(400);
+  await submit(full, today).expect(409);
+  await submit(unbooked, tomorrow).expect(409);
+  await submit(cancelled, tomorrow).expect(409);
+  await submit(half, today).expect(200);
+  await submit(half, today).expect(200);
+  const marks = (await Attendance.findOne({ event: event._id, campSession: half._id })).records;
+  assert.deepEqual(marks.map(({ player, status }) => [String(player), status]), [
+    [sibling.id, "PRESENT"],
+    [player.id, "ABSENT"],
+  ]);
+  const updated = await request(app).get(endpoint).set(auth(f.parent)).expect(200);
+  const record = updated.body.data.sessions.find((entry) => entry.campSessionId === half.id);
+  assert.equal(record.markedByParent, true);
+  assert.equal(record.reason, "Family commitment");
+  assert.equal(record.canReportAbsence, false);
+});
+
 test("parent cannot mutate admin attendance, fixtures, or read staff rosters", async () => {
   const f = await fixture();
   await request(app).post(`/api/admin/markSingleAttendance/${f.cls._id}`).set(auth(f.parent)).send(patch(f)).expect(403);

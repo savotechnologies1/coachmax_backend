@@ -23,6 +23,7 @@ const {
   dateOnlyToUtc,
   dateOnlyStartUtc,
   dateOnlyEndUtc,
+  todayDateOnly,
   addDateOnlyDays,
   formatDateOnly,
   formatTimestamp,
@@ -1072,6 +1073,7 @@ exports.getMyEventAttendance = async (req, res) => {
         title: event.title,
         eventType: event.eventType,
         status: record.status,
+        ...(record.markedByParent ? { markedByParent: true } : {}),
         sessionLabel: entry.campSession?.sessionLabel,
         sessionType: entry.campSession?.sessionType,
         startTime: entry.campSession?.startTime,
@@ -1106,6 +1108,31 @@ exports.getMyEventAttendance = async (req, res) => {
   }
 };
 
+function parentEventBookings(registration, campSessions) {
+  const { event, selectedSessions = [] } = registration;
+  if (!selectedSessions.length && !campSessions.length) {
+    const date = dateOnly(event.startDate);
+    const isCamp = ["CAMP", "HOLIDAY CAMP", "HOLIDAY_CAMP"].includes(String(event.eventType).toUpperCase());
+    if (date && !isCamp && date === (dateOnly(event.endDate) ?? date)) {
+      return [{ booking: event, date, scheduled: true }];
+    }
+  }
+
+  const campsById = new Map(campSessions.map((camp) => [String(camp._id), camp]));
+  return selectedSessions.flatMap((booking) => {
+    const date = dateOnly(booking.sessionDate, "registration.sessionDate");
+    const camp = booking.session
+      ? campsById.get(String(booking.session))
+      : campSessions.find((entry) => entry.sessionType === booking.sessionType && dateOnly(entry.sessionDate) === date);
+    const bookedDate = date ?? dateOnly(camp?.sessionDate);
+    return bookedDate ? [{
+      booking, camp, date: bookedDate,
+      sessionId: booking.session ?? camp?._id,
+      scheduled: !!camp && !camp.isCancelled && dateOnly(camp.sessionDate) === bookedDate,
+    }] : [];
+  });
+}
+
 exports.getMyEventAttendanceDetails = async (req, res) => {
   const parentId = req.parent?._id;
   if (!parentId) {
@@ -1122,7 +1149,7 @@ exports.getMyEventAttendanceDetails = async (req, res) => {
 
     const registration = await EventRegistration.findOne({ user: player._id, event: eventId })
       .select("event status selectedSessions")
-      .populate("event", "title eventType description venueName venue address startDate endDate")
+      .populate("event", "title eventType description venueName venue address startDate endDate startTime endTime isArchived")
       .lean();
     if (!registration?.event) {
       return res.status(404).json({ success: false, message: "Event registration not found" });
@@ -1142,7 +1169,12 @@ exports.getMyEventAttendanceDetails = async (req, res) => {
       const camp = campsById.get(String(entry.campSession));
       marks.set(`${date}/${entry.campSession ?? ""}`, {
         date,
+        campSessionId: entry.campSession,
         status: entry.records[0].status,
+        ...(entry.records[0].markedByParent ? {
+          markedByParent: true,
+          reason: entry.records[0].parentAbsenceReason,
+        } : {}),
         sessionLabel: camp?.sessionLabel,
         sessionType: camp?.sessionType,
         startTime: camp?.startTime,
@@ -1150,35 +1182,35 @@ exports.getMyEventAttendanceDetails = async (req, res) => {
       });
     }
 
-    const bookings = (registration.selectedSessions ?? []).flatMap((booking) => {
-      const date = dateOnly(booking.sessionDate, "registration.sessionDate");
-      const camp = booking.session
-        ? campsById.get(String(booking.session))
-        : campSessions.find((session) =>
-          session.sessionType === booking.sessionType && dateOnly(session.sessionDate) === date);
-      const bookedDate = date ?? dateOnly(camp?.sessionDate);
-      if (!bookedDate) return [];
-      return [{ booking, camp, date: bookedDate, sessionId: booking.session ?? camp?._id }];
-    });
+    const bookings = parentEventBookings(registration, campSessions);
     const bookingsPerDate = new Map();
     for (const { date } of bookings) bookingsPerDate.set(date, (bookingsPerDate.get(date) ?? 0) + 1);
 
-    const sessions = bookings.map(({ booking, camp, date, sessionId }) => {
+    const today = todayDateOnly();
+    const sessions = bookings.map(({ booking, camp, date, sessionId, scheduled }) => {
       const exact = `${date}/${sessionId ?? ""}`;
       const day = `${date}/`;
       const markKey = sessionId && marks.has(exact)
         ? exact
         : bookingsPerDate.get(date) === 1 ? day : null;
       const mark = marks.get(markKey);
+      const dayMark = bookingsPerDate.get(date) === 1 ? marks.get(day) : null;
       if (mark) marks.delete(markKey);
       if (markKey === exact && bookingsPerDate.get(date) === 1) marks.delete(day);
+      const status = mark?.status ?? (camp?.isCancelled || registration.status === "CANCELLED" ? "CANCELLED" : "NOT_MARKED");
       return {
         date,
+        campSessionId: sessionId,
         sessionType: booking.sessionType ?? camp?.sessionType,
         sessionLabel: camp?.sessionLabel,
         startTime: booking.startTime ?? camp?.startTime,
         endTime: booking.endTime ?? camp?.endTime,
-        status: mark?.status ?? (camp?.isCancelled || registration.status === "CANCELLED" ? "CANCELLED" : "NOT_MARKED"),
+        status,
+        markedByParent: mark?.markedByParent,
+        reason: mark?.reason,
+        canReportAbsence: scheduled && registration.status === "REGISTERED" &&
+          !registration.event.isArchived && date >= today && status === "NOT_MARKED" &&
+          (!dayMark || dayMark.status === "NOT_MARKED"),
       };
     });
     sessions.push(...marks.values());
@@ -1198,6 +1230,84 @@ exports.getMyEventAttendanceDetails = async (req, res) => {
   } catch (error) {
     console.error("getMyEventAttendanceDetails error:", error);
     return res.status(500).json({ success: false, message: "Could not load event attendance details" });
+  }
+};
+
+exports.reportParentEventAbsence = async (req, res) => {
+  const parentId = req.parent?._id;
+  if (!parentId) return res.status(403).json({ success: false, message: "A parent account is required" });
+  const { playerId, eventId } = req.params;
+  const { sessionDate: date, campSessionId, reason } = req.body ?? {};
+  if (!mongoose.isObjectIdOrHexString(playerId) || !mongoose.isObjectIdOrHexString(eventId) ||
+      (campSessionId != null && !mongoose.isObjectIdOrHexString(campSessionId)) || !isDateOnly(date)) {
+    return res.status(400).json({ success: false, message: "Choose a valid event session" });
+  }
+  if (typeof reason !== "string" || !reason.trim() || reason.trim().length > 2000) {
+    return res.status(400).json({ success: false, message: "Enter a reason for the absence" });
+  }
+  const dateKey = dateOnly(date);
+  if (dateKey < todayDateOnly()) {
+    return res.status(400).json({ success: false, message: "Past sessions can no longer be reported" });
+  }
+
+  try {
+    await mongoose.connection.transaction(async (session) => {
+      const player = await User.findOne({ _id: playerId, parentId }).select("_id").session(session);
+      if (!player) throw Object.assign(new Error("Unauthorized child profile"), { statusCode: 403 });
+      const registration = await EventRegistration.findOne({ user: player._id, event: eventId, status: "REGISTERED" })
+        .populate("event", "eventType startDate endDate isArchived").session(session).lean();
+      if (!registration?.event || registration.event.isArchived) {
+        throw Object.assign(new Error("Active event registration not found"), { statusCode: 404 });
+      }
+      const camps = await CampSession.find({ event: eventId }).session(session).lean();
+      const bookings = parentEventBookings(registration, camps).filter((booking) => booking.date === dateKey);
+      const target = bookings.find((booking) => String(booking.sessionId ?? "") === String(campSessionId ?? ""));
+      if (!target?.scheduled) {
+        throw Object.assign(new Error("This session is cancelled or is not booked for this child"), { statusCode: 409 });
+      }
+
+      const rows = (await Attendance.find({
+        event: eventId,
+        sessionDate: {
+          $gte: dateOnlyStartUtc(addDateOnlyDays(dateKey, -1)),
+          $lt: dateOnlyStartUtc(addDateOnlyDays(dateKey, 2)),
+        },
+        campSession: { $in: campSessionId && bookings.length === 1 ? [campSessionId, null] : [campSessionId ?? null] },
+      }).sort({ updatedAt: -1 }).session(session))
+        .filter((row) => dateOnly(row.sessionDate) === dateKey);
+      const marks = rows.flatMap((row) => row.records.filter((record) => String(record.player) === String(player._id)));
+      const parentsOnly = marks.some((record) => record.status === "ABSENT" && record.markedByParent) &&
+        marks.every((record) => record.status === "NOT_MARKED" || (record.status === "ABSENT" && record.markedByParent));
+      if (parentsOnly) return;
+      if (marks.some((record) => record.status !== "NOT_MARKED")) {
+        throw Object.assign(new Error("Attendance has already been marked for this session"), { statusCode: 409 });
+      }
+
+      const attendance = rows.find((row) => String(row.campSession ?? "") === String(campSessionId ?? "")) ||
+        new Attendance({ event: eventId, campSession: campSessionId, sessionDate: dateOnlyToUtc(dateKey), records: [] });
+      const record = attendance.records.find((item) => String(item.player) === String(player._id));
+      const absence = {
+        player: player._id,
+        status: "ABSENT",
+        markedByParent: true,
+        reason: reason.trim(),
+        remarks: reason.trim(),
+        parentAbsenceReason: reason.trim(),
+        parentReporter: parentId,
+        parentReportedAt: new Date(),
+      };
+      if (record) record.set(absence);
+      else attendance.records.push(absence);
+      await attendance.save({ session });
+    });
+    return res.json({ success: true, message: "Absence reported" });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({ success: false, message: "Attendance changed. Refresh and try again." });
+    }
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+    console.error("reportParentEventAbsence error:", error);
+    return res.status(500).json({ success: false, message: "Could not report the absence. Try again." });
   }
 };
 
@@ -2159,6 +2269,7 @@ exports.markEventSingleAttendance = async (req, res) => {
 
     if (existingRecord) {
       existingRecord.status = status;
+      existingRecord.markedByParent = false;
       if (trimmedReason !== undefined) {
         existingRecord.reason = trimmedReason;
         existingRecord.remarks = trimmedReason;
@@ -2280,6 +2391,7 @@ exports.markEventBulkAttendance = async (req, res) => {
         const existingRecord = existingByPlayer.get(record.player.toString());
         if (existingRecord) {
           existingRecord.status = record.status;
+          existingRecord.markedByParent = false;
           existingRecord.attendanceType = record.attendanceType;
           if (record.reason !== undefined) existingRecord.reason = record.reason;
           if (record.remarks !== undefined) existingRecord.remarks = record.remarks;
