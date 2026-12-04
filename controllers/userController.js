@@ -21,7 +21,7 @@ const bcrypt = require("bcryptjs");
 const generateToken = require("../utils/generateToken");
 const mongoose = require("mongoose");
 const { sendNotification } = require("../services/notificationService");
-const { dateOnly, dateOnlyToUtc, dateOnlyStartUtc, dateOnlyEndUtc, serializeTerm, ageGroupForYear, ageGroupContextYear, formatDateOnly } = require("../utils/dateTime");
+const { dateOnly, dateOnlyToUtc, dateOnlyStartUtc, dateOnlyEndUtc, todayDateOnly, serializeTerm, ageGroupForYear, ageGroupContextYear, formatDateOnly } = require("../utils/dateTime");
 
 const createAdminNotificationForRequest = async ({
   parent,

@@ -35,6 +35,7 @@ const MedicalRevision = require("../models/MedicalRevision");
 const Document = require("../models/Document");
 const Invoice = require("../models/Invoice");
 const { normalizeRecord } = require("../services/attendanceService");
+const { addDateOnlyDays, dateOnlyToUtc, todayDateOnly } = require("../utils/dateTime");
 const { validateContent } = require("../utils/upload");
 const { generateClassInvoice, generateInvoiceNumber } = require("../services/invoiceService");
 const Notification = require("../models/Notification");
@@ -77,6 +78,35 @@ async function fixture() {
 }
 const auth = (person) => ({ Authorization: `Bearer ${person.token}` });
 const patch = (f, extra = {}) => ({ sessionDate: "26/10/2026", playerId: String(f.players[0]._id), status: "PRESENT", ...extra });
+
+test("a parent can report today's class absence and cannot report a past date", async () => {
+  const f = await fixture();
+  const player = f.players[0];
+  const today = todayDateOnly();
+  const yesterday = addDateOnlyDays(today, -1);
+  const dayOfWeek = new Intl.DateTimeFormat("en-AU", { weekday: "long", timeZone: "UTC" })
+    .format(dateOnlyToUtc(today)).toUpperCase();
+  await Term.updateOne({ _id: f.term._id }, {
+    startDate: dateOnlyToUtc(yesterday),
+    endDate: dateOnlyToUtc(addDateOnlyDays(today, 7)),
+  });
+  await Class.updateOne({ _id: f.cls._id }, { dayOfWeek });
+  await User.updateOne({ _id: player._id }, { $addToSet: { assignedClasses: f.cls._id } });
+
+  const submit = (sessionDate) => request(app)
+    .post("/api/user/attendance/mark-absent")
+    .set(auth(f.parent))
+    .send({ playerId: player.id, classId: f.cls.id, sessionDate, reason: "Family commitment" });
+
+  const past = await submit(yesterday).expect(400);
+  assert.match(past.body.message, /past sessions/);
+  const result = await submit(today).expect(200);
+  assert.equal(result.body.data.status, "ABSENT");
+  assert.equal(result.body.data.sessionDate, today);
+  const attendance = await Attendance.findOne({ class: f.cls._id });
+  assert.equal(attendance.records[0].markedByParent, true);
+  assert.equal(attendance.records[0].parentAbsenceReason, "Family commitment");
+});
 
 test("event attendance is limited to the selected child and calendar month", async () => {
   const f = await fixture();
